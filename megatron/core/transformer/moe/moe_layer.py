@@ -25,7 +25,7 @@ from megatron.core.transformer.moe.token_dispatcher import (
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.moe.experts import TEGroupedMLP
-from megatron.core.transformer.moe.eplb_manager import HAVE_EPLB, get_or_create_eplb_manager
+from megatron.core.transformer.moe.eplb_manager import HAVE_EPLB, EPLBManager, Placement
 
 try:
     import transformer_engine as te  # pylint: disable=unused-import
@@ -38,88 +38,67 @@ except ImportError:
 
 
 class _EPLBReplicaGradReduceStartFunction(torch.autograd.Function):
-    """Autograd function to trigger EPLB replica gradient reduction during backward.
-    
-    This function wraps the MoE INPUT (not output) so that its backward fires AFTER
-    the MoE layer's backward is complete. The backward execution order is:
-    
-    Forward:  input → [wrap] → MoE forward → output
-    Backward: output_grad → MoE backward → [wrap backward] → input_grad
-    
-    By wrapping the input, the wrapper's backward fires after MoE backward completes,
-    which means replica gradients are already in main_grad and ready for reduction.
-    
-    The reduction happens for EVERY microbatch (unlike DDP which only reduces on
-    the last microbatch) because replica gradients must be aggregated to master
-    experts immediately for correct gradient accumulation.
+    """Wrap the dispatch input so reduction runs after expert backward.
+
+    Forward:  input → [wrap] → dispatch → experts → combine
+    Backward: output_grad → expert backward → [reduce replica grads] → input_grad
+
+    By the time this hook runs, expert Wgrad has populated replica main_grad.
+    DDP can defer its reduction until the last microbatch, but replica slots
+    can change owners between microbatches. Reduce them into the matching
+    masters on every microbatch.
     """
-    
+
     @staticmethod
-    def forward(ctx, hidden_states, moe_layer, virtual_layer_id):
+    def forward(ctx, hidden_states, moe_layer, placement):
         ctx.moe_layer = moe_layer
-        ctx.virtual_layer_id = virtual_layer_id
+        ctx.save_for_backward(*placement.maps)
         return hidden_states
-    
+
     @staticmethod
     def backward(ctx, grad_output):
-        ctx.moe_layer._eplb_start_grad_reduce(
-            virtual_layer_id=ctx.virtual_layer_id
-        )
+        ctx.moe_layer._eplb_start_grad_reduce(Placement(*ctx.saved_tensors))
         return grad_output, None, None
 
 
 class _EPLBReplicaGradReduceFinishFunction(torch.autograd.Function):
-    """Autograd function to finish EPLB replica gradient reduction during backward.
-    
-    This function wraps the MoE INPUT (not output) so that its backward fires AFTER
-    the MoE layer's backward is complete. The backward execution order is:
-    
-    Forward:  input → [wrap] → MoE forward → output
-    Backward: output_grad → MoE backward → [wrap backward] → input_grad
-    
-    By wrapping the input, the wrapper's backward fires after MoE backward completes,
-    which means replica gradients are already in main_grad and ready for reduction.
-    
-    The reduction happens for EVERY microbatch (unlike DDP which only reduces on
-    the last microbatch) because replica gradients must be aggregated to master
-    experts immediately for correct gradient accumulation.
+    """Join replica reductions at the end of attention backward.
+
+    Wrapping the attention input lets the communication stream reduce replicas
+    while the router and attention run backward. DDP can then read the complete
+    master gradients once the compute stream has joined that stream.
     """
-    
+
     @staticmethod
     def forward(ctx, hidden_states, moe_layer):
-        """Forward pass: save moe_layer reference and pass through input."""
         ctx.moe_layer = moe_layer
         return hidden_states
-    
+
     @staticmethod
     def backward(ctx, grad_output):
-        """Backward pass: finish EPLB replica gradient reduction.
-        """        
-        ctx.moe_layer._eplb_finish_grad_reduce()
-        # EPLB master expert params are deferred in DDP backward hooks. Trigger
-        # their ready-registration only after EPLB replica grad-reduce finishes.
+        ctx.moe_layer.eplb_manager.finish_grad_reduce()
+        # DDP defers master readiness until the replica contributions are visible.
         ctx.moe_layer._eplb_register_master_grad_ready()
         return grad_output, None
 
 
 class _EPLBWeightSyncFunction(torch.autograd.Function):
-    """Autograd function to sync EPLB replica weights.
-    Used in bprop w/o recompute to sync replica weights with masters.
+    """Restore replica weights before expert Dgrad when skipping recomputation.
+
+    Later forwards can overwrite the shared slots. Wrapping the MoE output
+    makes backward reload this forward's weights before expert backward reads
+    them. A just-recomputed MoE already has those weights in the slots.
     """
 
     @staticmethod
-    def forward(ctx, hidden_states, moe_layer, virtual_layer_id):
-        ctx.moe_layer = moe_layer
-        ctx.virtual_layer_id = virtual_layer_id
+    def forward(ctx, hidden_states, manager, placement):
+        ctx.manager = manager
+        ctx.save_for_backward(*placement.maps)
         return hidden_states
-    
+
     @staticmethod
     def backward(ctx, grad_output):
-        if ctx.moe_layer.eplb_manager is not None:
-            ctx.moe_layer.eplb_manager.runtime.weight_sync(
-                layer_id=ctx.virtual_layer_id,
-                async_finish=False,
-            )
+        ctx.manager.weight_sync(Placement(*ctx.saved_tensors))
         return grad_output, None, None
 
 
@@ -228,19 +207,22 @@ class MoELayer(BaseMoELayer):
             if not HAVE_EPLB:
                 raise ImportError(
                     "EPLB is enabled but eplb module could not be imported. "
-                    "Please ensure megatron.core.transformer.moe.eplb is available."
+                    "Please install the matching ultra_ep extension."
                 )
-            self.eplb_manager = get_or_create_eplb_manager(
+            self.eplb_manager = EPLBManager(
                 config=config,
                 ep_group=self.ep_group,
             )
             # Number of experts to compute = local masters + local replicas
-            self.num_local_physical_experts = self.eplb_manager.num_local_physical_experts
-            self.num_global_physical_experts = self.eplb_manager.num_global_physical_experts
-            self.local_physical_expert_indices = self.eplb_manager.local_physical_expert_indices
-            # Event handles
-            self._eplb_grad_reduce_event_handle = None
-            self._eplb_weight_sync_event_handle = None
+            manager = self.eplb_manager.runtime
+            self.num_local_physical_experts = manager.num_local_physical_experts
+            self.num_global_physical_experts = manager.num_global_physical_experts
+            self.local_physical_expert_indices = list(
+                range(
+                    self.ep_group.rank() * self.num_local_physical_experts,
+                    (self.ep_group.rank() + 1) * self.num_local_physical_experts,
+                )
+            )
 
         else:
             self.num_local_physical_experts = self.num_local_master_experts
@@ -324,23 +306,24 @@ class MoELayer(BaseMoELayer):
               _ParamAndGradBuffer skips ``is_eplb_replica`` params, these assignments
               are never overwritten.
 
-        Master expert pointer registration (``construct_local_master_ptr_pool``)
+        Master expert pointer registration (``bind_experts``)
         is deferred to :meth:`_eplb_register_master_experts`, which MUST be called
         after DDP initialization completes (when ``main_grad`` has been assigned to
         master weights by ``_ParamAndGradBuffer``).
         """
-        num_local_master = self.eplb_manager.num_local_master_experts
-        num_local_redundant = self.eplb_manager.num_local_redundant_experts
+        manager = self.eplb_manager.runtime
+        num_local_master = manager.num_local_master_experts
+        num_local_redundant = manager.num_local_redundant_experts
         num_local_physical = num_local_master + num_local_redundant
-        expert_fc1_numel = self.eplb_manager.expert_fc1_numel
-        expert_fc2_numel = self.eplb_manager.expert_fc2_numel
+        expert_fc1_numel = manager.expert_fc1_numel
+        expert_fc2_numel = manager.expert_fc2_numel
         local_replica_weight_buffers = [
-            self.eplb_manager.local_replica_fc1_weight_buffer,
-            self.eplb_manager.local_replica_fc2_weight_buffer,
+            manager.local_replica_fc1_weight_buffer,
+            manager.local_replica_fc2_weight_buffer,
         ]
         local_replica_grad_buffers = [
-            self.eplb_manager.local_replica_fc1_grad_buffer,
-            self.eplb_manager.local_replica_fc2_grad_buffer,
+            manager.local_replica_fc1_grad_buffer,
+            manager.local_replica_fc2_grad_buffer,
         ]
 
         # UltraEP exposes fc1/fc2 as strided views into the full replica buffers:
@@ -397,21 +380,20 @@ class MoELayer(BaseMoELayer):
         self._eplb_master_ptrs_registered = False
 
     def _eplb_register_master_experts(self):
-        """Phase 2: Register master expert weight/grad pointers with UltraEP runtime.
+        """Phase 2: Bind master expert weight/grad pointers to this layer.
 
         MUST be called AFTER DDP initialization (``_ParamAndGradBuffer`` has mapped
         master expert weights to contiguous ``param_data`` and assigned ``main_grad``
         from ``grad_data``).
 
         This method collects the **final** ``.data`` and ``.main_grad`` tensor
-        pointers for master experts and passes them to UltraEP's
-        ``construct_local_master_ptr_pool`` so that ``weight_sync`` and
-        ``grad_reduce`` operations can locate the correct device memory.
+        pointers for master experts so that ``weight_sync`` and ``grad_reduce``
+        operate on the buffers owned by DDP.
         """
         if self._eplb_master_ptrs_registered:
             return
 
-        num_local_master = self.eplb_manager.num_local_master_experts
+        num_local_master = self.eplb_manager.runtime.num_local_master_experts
 
         master_fc1_weights = []
         master_fc2_weights = []
@@ -436,8 +418,7 @@ class MoELayer(BaseMoELayer):
                     master_fc2_weights.append(master_weight.data)
                     master_fc2_grads.append(master_weight.main_grad)
 
-        self.eplb_manager.runtime.construct_local_master_ptr_pool(
-            layer_id=self.layer_number,
+        self.eplb_manager.bind_experts(
             fc1_weights=master_fc1_weights,
             fc2_weights=master_fc2_weights,
             fc1_grads=master_fc1_grads,
@@ -445,29 +426,15 @@ class MoELayer(BaseMoELayer):
         )
         self._eplb_master_ptrs_registered = True
     
-    def _eplb_start_grad_reduce(
-        self,
-        virtual_layer_id: int,
-        async_finish: bool = True,
-    ):
-        self._eplb_grad_reduce_event_handle = (
-            self.eplb_manager.runtime.grad_reduce(
-                layer_id=virtual_layer_id,
-                async_finish=async_finish,
-            )
-        )
-
-    def _eplb_finish_grad_reduce(self):
-        if self._eplb_grad_reduce_event_handle is not None:
-            self._eplb_grad_reduce_event_handle.current_stream_wait()
-            self._eplb_grad_reduce_event_handle = None
+    def _eplb_start_grad_reduce(self, placement):
+        self.eplb_manager.grad_reduce(placement)
 
     def _eplb_register_master_grad_ready(self):
         """Manually register EPLB master expert grads as ready in DDP.
 
         EPLB master params skip ``register_grad_ready`` in DDP backward hooks to
         avoid racing with asynchronous EPLB replica->master grad reduce. After
-        ``_eplb_finish_grad_reduce`` establishes stream dependency, this method
+        ``finish_grad_reduce`` establishes stream dependency, this method
         marks master expert params ready so bucketed DDP communication can start.
         """
         for param in self.experts.parameters():
@@ -600,16 +567,6 @@ class MoELayer(BaseMoELayer):
         if self.eplb_enabled and not self._eplb_master_ptrs_registered:
             self._eplb_register_master_experts()
 
-        # Allocate a virtual layer ID for this micro-batch OUTSIDE custom_forward
-        # so that tensor_parallel.checkpoint (activation recompute) captures the
-        # same ID via closure — both the original forward and the recompute
-        # forward use identical placement / reroute-buffer slots.
-        virtual_layer_id = None
-        if self.eplb_enabled:
-            virtual_layer_id = self.eplb_manager.allocate_microbatch_slot(
-                self.layer_number
-            )
-
         # MoE forward: route -> dispatch -> compute -> combine
         def custom_forward(hidden_states):
             try:
@@ -618,18 +575,16 @@ class MoELayer(BaseMoELayer):
 
                 # EPLB: expand routing map to include replica assignments
                 if self.eplb_enabled and self.eplb_manager is not None:
-                    # Update replica placement based on real-time expert loads.
-                    self.eplb_manager.update_placement(virtual_layer_id, routing_map)
-                    # Sync replica weights with masters.
-                    self._eplb_weight_sync_event_handle = (
-                        self.eplb_manager.runtime.weight_sync(
-                            layer_id=virtual_layer_id, async_finish=True
-                        )
+                    # Checkpoint recomputation solves its own placement from the replayed routing.
+                    manager = self.eplb_manager.runtime
+                    placement = manager.solve_placement(
+                        routing_map, profile_layer=self.layer_number
                     )
-                    # Reroute tokens to replica experts.
-                    probs, routing_map = self.eplb_manager.reroute(
-                        virtual_layer_id, probs, routing_map
-                    )
+                    # Overlap master-to-replica copies with rerouting and preprocessing.
+                    weight_ready = self.eplb_manager.weight_sync(placement, async_finish=True)
+                    probs, routing_map = manager.reroute(placement, probs, routing_map)
+                    # Release forward-only quotas. Backward only needs the maps.
+                    placement = Placement(*placement.maps)
 
                 hidden_states, probs, residual = self.preprocess(hidden_states, probs, routing_map)
             except MoECudaGraphPartialCaptureSignal as e:
@@ -640,18 +595,11 @@ class MoELayer(BaseMoELayer):
                 # We need to return the intermediate tensors as CUDA graph outputs.
                 return e.get_early_return_outputs(hidden_states, shared_expert_output)
 
-            # EPLB: Wrap input with autograd function to trigger replica gradient reduction
-            # during backward pass. By wrapping the INPUT, the wrapper's backward fires AFTER
-            # the MoE layer's backward is complete (when gradients are in main_grad).
-            # This ensures replica gradients are reduced after each microbatch's backward
-            # (not just the last one like DDP overlap_grad_reduce).
             if self.eplb_enabled:
                 hidden_states = _EPLBReplicaGradReduceStartFunction.apply(
-                    hidden_states, self, virtual_layer_id
+                    hidden_states, self, placement
                 )
-                if self._eplb_weight_sync_event_handle is not None:
-                    self._eplb_weight_sync_event_handle.current_stream_wait()
-                    self._eplb_weight_sync_event_handle = None
+                weight_ready.current_stream_wait()
 
             dispatched_input, probs = self.dispatch(hidden_states, probs)
             output, mlp_bias = self.routed_experts_compute(dispatched_input, probs, residual)
@@ -659,7 +607,7 @@ class MoELayer(BaseMoELayer):
             if self.eplb_enabled and not (self.moe_layer_recompute or self.is_full_recompute):
                 # Re-sync replica weights with masters in bprop w/o recompute.
                 output = _EPLBWeightSyncFunction.apply(
-                    output, self, virtual_layer_id
+                    output, self.eplb_manager, placement
                 )
             return output, mlp_bias
 
