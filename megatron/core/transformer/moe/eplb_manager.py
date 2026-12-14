@@ -1,165 +1,65 @@
-from typing import List, Optional, Tuple, Union, Dict
+"""Per-layer expert bindings backed by one shared UltraEP Manager per EP group."""
 
 import torch
-from megatron.core import utils
-from megatron.core.transformer.transformer_config import TransformerConfig
 
 try:
     import ultra_ep
+    from ultra_ep import Placement
+
     HAVE_EPLB = True
 except ImportError:
+    Placement = None
     HAVE_EPLB = False
 
 
+# Layers in an EP group share the replica buffers and communication streams.
+_eplb_manager_registry = {}
+
+
 class EPLBManager:
-    """Wrapper class for UltraEP manager.
+    """Bind one layer's master pointers to the shared UltraEP runtime.
 
-    When pipeline parallelism is enabled (``pp_size > 1``), the manager
-    allocates per-microbatch placement / reroute-buffer slots using
-    *virtual layer IDs*.  This lets each in-flight micro-batch keep its
-    own snapshot of placement state without any extra copies or
-    synchronisation; autograd naturally pairs forward ↔ backward via the
-    virtual ID saved in ``ctx``.
+    Each in-flight microbatch saves its own maps in autograd, so PP/VPP
+    backward uses the placement from the matching forward.
     """
-    
-    def __init__(
-        self,
-        config: TransformerConfig,
-        ep_group: torch.distributed.ProcessGroup,
-    ):
-        self.group = ep_group
-        self.rank = utils.get_pg_rank(ep_group)
-        self.num_ranks = utils.get_pg_size(ep_group)
 
-        self.num_local_master_experts = config.num_moe_experts // self.num_ranks
-        self.num_local_redundant_experts = config.moe_num_redundant_experts_per_rank
-        self.num_local_physical_experts = self.num_local_master_experts + self.num_local_redundant_experts
-        self.num_global_logical_experts = config.num_moe_experts
-        self.num_global_physical_experts = self.num_global_logical_experts + self.num_ranks * self.num_local_redundant_experts
-        self.local_physical_expert_indices = [
-            self.rank * self.num_local_physical_experts + i for i in range(self.num_local_physical_experts)
-        ]
-        
-        self.expert_fc1_numel = 2 * config.hidden_size * config.moe_ffn_hidden_size
-        self.expert_fc2_numel = config.hidden_size * config.moe_ffn_hidden_size
-        self.expert_total_numel = self.expert_fc1_numel + self.expert_fc2_numel
+    def __init__(self, config, ep_group):
+        spec = dict(
+            num_local_master_experts=config.num_moe_experts // ep_group.size(),
+            num_local_redundant_experts=config.moe_num_redundant_experts_per_rank,
+            expert_fc1_numel=(2 if config.gated_linear_unit else 1)
+            * config.hidden_size
+            * config.moe_ffn_hidden_size,
+            expert_fc2_numel=config.hidden_size * config.moe_ffn_hidden_size,
+            weight_data_dtype=config.params_dtype,
+        )
+        if ep_group not in _eplb_manager_registry:
+            _eplb_manager_registry[ep_group] = ultra_ep.Manager(group=ep_group, **spec)
+        self.runtime = _eplb_manager_registry[ep_group]
+        if any(getattr(self.runtime, name) != value for name, value in spec.items()):
+            raise ValueError(
+                "MoE layers sharing an EP manager must have the same expert layout"
+            )
+        self.comm_stream = self.runtime.get_comm_stream()
+        self.weight_ptrs = self.grad_ptrs = None
 
-        # For PP/VPP: peak in-flight micro-batches per layer < pp_size * (vpp_size + 1).
-        # For DDP-only (pp_size == 1) this stays 1 → zero overhead.
-        pp_size = config.pipeline_model_parallel_size
-        vpp_size = config.virtual_pipeline_model_parallel_size
-        if vpp_size is None or vpp_size <= 1:
-            max_inflight_mbs = pp_size
-        else:
-            max_inflight_mbs = pp_size * (vpp_size + 1)
+    def bind_experts(self, fc1_weights, fc2_weights, fc1_grads, fc2_grads):
+        self.weight_ptrs = self.runtime.make_weight_ptrs(fc1_weights, fc2_weights)
+        self.grad_ptrs = self.runtime.make_grad_ptrs(fc1_grads, fc2_grads)
 
-        # IMPORTANT: activation checkpointing can increment virtual layer counter
-        # by 2x, so allocate ring buffer for 3x slots to avoid conflicts
-        self.max_microbatches = max(1, max_inflight_mbs) * 3
-
-        self.runtime = ultra_ep.Manager(
-            group=self.group,
-            num_layers=config.num_layers,
-            num_local_master_experts=self.num_local_master_experts,
-            num_local_redundant_experts=self.num_local_redundant_experts,
-            expert_fc1_numel=self.expert_fc1_numel,
-            expert_fc2_numel=self.expert_fc2_numel,
-            is_train=True,
-            explicitly_destroy=False,
-            max_microbatches=self.max_microbatches,
+    def weight_sync(self, placement, async_finish=False):
+        return self.runtime.weight_sync(
+            placement, *self.weight_ptrs, async_finish=async_finish
         )
 
-        # Mirror replica buffers (GPU) from runtime. Full buffers remain available
-        # for compatibility; fc1/fc2 buffers are strided views whose expert rows
-        # are contiguous, with rows separated by the full-expert stride.
-        self.local_replica_weight_buffer: torch.Tensor = self.runtime.local_replica_weight_buffer
-        self.local_replica_fc1_weight_buffer: torch.Tensor = self.runtime.local_replica_fc1_weight_buffer
-        self.local_replica_fc2_weight_buffer: torch.Tensor = self.runtime.local_replica_fc2_weight_buffer
-        self.local_replica_grad_buffer: torch.Tensor = self.runtime.local_replica_grad_buffer
-        self.local_replica_fc1_grad_buffer: torch.Tensor = self.runtime.local_replica_fc1_grad_buffer
-        self.local_replica_fc2_grad_buffer: torch.Tensor = self.runtime.local_replica_fc2_grad_buffer
-   
-    @torch.no_grad()
-    def update_placement(self, layer_id: int, routing_map: torch.Tensor):
-        """
-        Update the placement of the experts based on the routing stats.
-        Uses EPLB-style greedy replication + LPT bin-packing, implemented in C++
-        for minimal overhead. Masters remain fixed; only replica slots are updated.
-        
-        Every rank computes the identical deterministic result, so no broadcast is needed.
-        
-        Args:
-            layer_id: Virtual layer ID (from ``allocate_microbatch_slot``).
-            routing_map: ``[num_tokens, num_global_logical_experts]`` bool tensor.
-        """
-        # Run the C++ placement algorithm on device.
-        self.runtime.update_placement(layer_id, routing_map)
-    
-    def reroute(
-        self,
-        layer_id: int,
-        probs: torch.Tensor,
-        routing_map: torch.Tensor,
-        backend: str = "cuda",
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """
-        Expand routing map from [num_tokens, num_global_logical_experts] to
-        [num_tokens, num_global_physical_experts] using deterministic round-robin
-        dispatch across physical replicas.
+    def grad_reduce(self, placement):
+        return self.runtime.grad_reduce(placement, *self.grad_ptrs, async_finish=True)
 
-        For each logical expert l with C_l physical instances, the k-th token
-        (ordered by global token index) is assigned to l2p[l, k % C_l].
-        This ensures even load distribution across replicas.
+    def finish_grad_reduce(self):
+        # Joining submitted communication needs no per-microbatch event slot.
+        torch.cuda.current_stream().wait_stream(self.comm_stream)
 
-        Gradient flow is handled via a custom autograd Function:
-          Forward:  expanded_probs[t, phys] = probs[t, logical]  (scatter)
-          Backward: grad_probs[t, logical]  = grad_out[t, phys]   (gather)
-
-        Args:
-            layer_id: Virtual layer ID (from ``allocate_microbatch_slot``).
-            probs: ``[num_tokens, num_global_logical_experts]`` float (GPU).
-            routing_map: ``[num_tokens, num_global_logical_experts]`` bool (GPU).
-            backend: reroute backend selector. Only ``"cuda"`` is supported.
-
-        Returns:
-            ``(expanded_probs, expanded_routing_map)`` in the physical expert space.
-        """
-        return self.runtime.reroute(
-            layer_id, probs, routing_map, backend
-        )
-
-    def allocate_microbatch_slot(self, real_layer_id: int) -> int:
-        """Allocate a virtual layer ID for the next micro-batch on this layer.
-
-        The returned ID encodes both the real layer and the micro-batch slot.
-        Pass this ID (instead of the raw layer number) to ``update_placement``,
-        ``reroute``, ``weight_sync``, and ``grad_reduce`` so that each
-        in-flight micro-batch uses its own placement / reroute-buffer slot.
-
-        For DDP-only (``max_microbatches == 1``) this returns ``real_layer_id``
-        unchanged.
-        """
-        return self.runtime.allocate_microbatch_slot(real_layer_id)
-
-
-# Global registry for eplb manager instances
-# Shared by all MoE layers within an EP group.
-_eplb_manager_registry: Dict[int, EPLBManager] = {}
-
-def get_or_create_eplb_manager(
-    config: TransformerConfig,
-    ep_group: torch.distributed.ProcessGroup,
-) -> EPLBManager:
-    """
-    Get or create an EPLB manager instance.
-    """
-    key = id(ep_group)
-    global _eplb_manager_registry
-    if key not in _eplb_manager_registry:
-        _eplb_manager_registry[key] = EPLBManager(config, ep_group)
-    return _eplb_manager_registry[key]
 
 def clear_eplb_manager_registry():
-    """Clear the global eplb manager registry."""
-    global _eplb_manager_registry
+    """Drop shared owners after all model/graph users have been released."""
     _eplb_manager_registry.clear()
